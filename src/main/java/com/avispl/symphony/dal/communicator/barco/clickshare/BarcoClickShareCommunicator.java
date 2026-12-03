@@ -9,6 +9,7 @@ import com.avispl.symphony.api.dal.dto.control.ControllableProperty;
 import com.avispl.symphony.api.dal.dto.monitor.ExtendedStatistics;
 import com.avispl.symphony.api.dal.dto.monitor.Statistics;
 import com.avispl.symphony.api.dal.error.CommandFailureException;
+import com.avispl.symphony.api.dal.error.ResourceNotReachableException;
 import com.avispl.symphony.api.dal.monitor.Monitorable;
 import com.avispl.symphony.dal.communicator.RestCommunicator;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -84,6 +85,27 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
     private String encodedCreds;
     ExtendedStatistics localStatistics;
     private final ReentrantLock controlOperationsLock = new ReentrantLock();
+    private final AdapterMetadata adapterMetadata = new AdapterMetadata();
+    /** Last successfully collected values per property group, reported when the group fails in a later cycle. */
+    private final Map<String, Map<String, String>> lastGoodGroupStatistics = new HashMap<>();
+    private final Map<String, List<AdvancedControllableProperty>> lastGoodGroupControls = new HashMap<>();
+
+    /** Collection method of one property group. */
+    @FunctionalInterface
+    private interface GroupFetcher {
+        void fetch(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception;
+    }
+
+    /** Outcome of the property groups of one monitoring cycle. */
+    private static final class GroupResults {
+        private int attempted;
+        private int failed;
+        private Exception lastError;
+
+        private boolean allFailed() {
+            return attempted > 0 && failed == attempted;
+        }
+    }
 
     private long latestControlTimestamp;
     private long controlsCooldownTimeout = 3000;
@@ -109,8 +131,8 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
         controlOperationsLock.lock();
         try{
             updateSupportedApiVersion();
-            if(property.matches("Display#Output\\s\\d{1,3}\\sResolution")){
-                String displayNumber = property.split(" ")[1];
+            if(property.matches("Display#Output\\d{1,3}Resolution")){
+                String displayNumber = property.replaceAll("\\D", "");
                 putDeviceMode(String.format(V1_DISPLAY_RESOLUTION, displayNumber), "value", value, property);
                 return;
             }
@@ -238,6 +260,7 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
                         break;
                     case DISPLAY_STANDBY_NAME:
                         putDeviceMode(V1_DISPLAY_STANDBY_STATE, "value", "0".equals(value) ? "false" : "true", property);
+                        break;
                     case REBOOT_NAME:
                         requestReboot();
                         break;
@@ -259,8 +282,17 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
             throw new IllegalArgumentException("Controllable properties cannot be null or empty");
         }
 
+        List<String> failures = new ArrayList<>();
         for(ControllableProperty controllableProperty: list){
-            controlProperty(controllableProperty);
+            try {
+                controlProperty(controllableProperty);
+            } catch (Exception e) {
+                logger.error(String.format("Unable to apply control %s", controllableProperty.getProperty()), e);
+                failures.add(String.format("%s: %s", controllableProperty.getProperty(), e.getMessage()));
+            }
+        }
+        if(!failures.isEmpty()){
+            throw new CommandFailureException(getHost(), "controlProperties", String.join("; ", failures));
         }
     }
 
@@ -274,29 +306,33 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
 
         controlOperationsLock.lock();
         try {
-            updateSupportedApiVersion();
             if(isValidControlCoolDown() && localStatistics != null){
                 if (logger.isDebugEnabled()) {
                     logger.debug("Device is occupied. Skipping statistics refresh call.");
                 }
+                localStatistics.getStatistics().putAll(adapterMetadata.statistics());
                 extendedStatistics.setStatistics(localStatistics.getStatistics());
                 extendedStatistics.setControllableProperties(localStatistics.getControllableProperties());
                 return Collections.singletonList(extendedStatistics);
             }
 
+            refreshSupportedApiVersion();
+
             Map<String, String> statistics = new HashMap<>();
             List<AdvancedControllableProperty> controls = new ArrayList<>();
+            GroupResults results = new GroupResults();
 
-            try {
-                if(supportedApiVersion.contains("v1")){
-                    v1ApiRoute(statistics, controls);
-                } else if(supportedApiVersion.contains("v2")){
-                    v2ApiRoute(statistics, controls);
-                }
-            } catch (Exception e){
-                logger.error("Error during fetching statistics properties: " + e.getMessage());
+            if(supportedApiVersion.contains("v1")){
+                v1ApiRoute(statistics, controls, results);
+            } else if(supportedApiVersion.contains("v2")){
+                v2ApiRoute(statistics, controls, results);
+            }
+            if(results.allFailed()){
+                throw new ResourceNotReachableException(String.format("Unable to collect any of %s ClickShare property groups",
+                        results.attempted), results.lastError);
             }
 
+            statistics.putAll(adapterMetadata.statistics());
             extendedStatistics.setStatistics(statistics);
             extendedStatistics.setControllableProperties(controls);
             localStatistics = extendedStatistics;
@@ -317,6 +353,24 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * (fetching data before the baseUrl which is not possible to set at this stage because of the init() process as well)
      * @throws Exception during http communication
      */
+    /**
+     * Re-read the API version the device supports, once per monitoring cycle, so a firmware upgrade or downgrade is
+     * picked up without restarting the adapter. When the version changes, the last good values of the property
+     * groups are dropped: they belong to the previous API version's groups.
+     * @throws Exception during http communication (the device is unreachable)
+     */
+    private void refreshSupportedApiVersion() throws Exception {
+        String detectedApiVersion = String.format("%s/", getSupportedVersion());
+        if(!detectedApiVersion.equals(supportedApiVersion)){
+            if(!StringUtils.isNullOrEmpty(supportedApiVersion) && logger.isInfoEnabled()){
+                logger.info(String.format("ClickShare API version changed from %s to %s", supportedApiVersion, detectedApiVersion));
+            }
+            supportedApiVersion = detectedApiVersion;
+            lastGoodGroupStatistics.clear();
+            lastGoodGroupControls.clear();
+        }
+    }
+
     private void updateSupportedApiVersion() throws Exception {
         if(StringUtils.isNullOrEmpty(supportedApiVersion)){
             supportedApiVersion = String.format("%s/", getSupportedVersion());
@@ -329,35 +383,35 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * @param controls list to add controllable properties to
      * @throws Exception during http communication
      */
-    private void v1ApiRoute(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
+    private void v1ApiRoute(Map<String, String> statistics, List<AdvancedControllableProperty> controls, GroupResults results) {
         if(!supportedApiVersion.contains(".")){
             throw new UnsupportedOperationException("The v1 API version without minor version is not supported");
         }
         int minorApiVersion = Integer.parseInt(supportedApiVersion.replaceAll("\\/", "").split("\\.")[1]);
 
         if(minorApiVersion >= 0){
-            v1_0_RequestDeviceInfo(statistics, controls);
+            collectGroup("v1.0", statistics, controls, results, this::v1_0_RequestDeviceInfo);
         }
         if(minorApiVersion >= 5){
-            v1_5_RequestDeviceInfo(statistics, controls);
+            collectGroup("v1.5", statistics, controls, results, this::v1_5_RequestDeviceInfo);
         }
         if(minorApiVersion >= 6){
-            v1_6_RequestDeviceInfo(statistics, controls);
+            collectGroup("v1.6", statistics, controls, results, this::v1_6_RequestDeviceInfo);
         }
         if(minorApiVersion >= 7){
-            v1_7_RequestDeviceInfo(statistics, controls);
+            collectGroup("v1.7", statistics, controls, results, this::v1_7_RequestDeviceInfo);
         }
         if(minorApiVersion >= 8){
-            v1_8_RequestDeviceInfo(statistics, controls);
+            collectGroup("v1.8", statistics, controls, results, this::v1_8_RequestDeviceInfo);
         }
         if(minorApiVersion >= 11){
-            v1_11_RequestDeviceInfo(statistics);
+            collectGroup("v1.11", statistics, controls, results, (s, c) -> v1_11_RequestDeviceInfo(s));
         }
         if(minorApiVersion >= 13){
-            v1_13_RequestDeviceInfo(statistics, controls);
+            collectGroup("v1.13", statistics, controls, results, this::v1_13_RequestDeviceInfo);
         }
         if(minorApiVersion >= 14){
-            v1_14_RequestDeviceInfo(statistics, controls);
+            collectGroup("v1.14", statistics, controls, results, this::v1_14_RequestDeviceInfo);
         }
     }
 
@@ -367,25 +421,64 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * @param controls list to add controllable properties to
      * @throws Exception during http communication
      */
-    private void v2ApiRoute(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
+    private void v2ApiRoute(Map<String, String> statistics, List<AdvancedControllableProperty> controls, GroupResults results) {
+        collectGroup("v2.operations", statistics, controls, results, this::v2RequestSupportedOperations);
+        collectGroup("v2.powerManagement", statistics, controls, results, this::v2RequestPowerStatus);
+        collectGroup("v2.video", statistics, controls, results, this::v2RequestVideoMode);
+        collectGroup("v2.audio", statistics, controls, results, this::v2RequestAudioMode);
+        collectGroup("v2.network", statistics, controls, results, (s, c) -> v2RequestNetworkConfiguration(s));
+        collectGroup("v2.deviceIdentity", statistics, controls, results, (s, c) -> v2RequestDeviceIdentity(s));
+        collectGroup("v2.features", statistics, controls, results, this::v2RequestFeatures);
+        collectGroup("v2.personalization", statistics, controls, results, this::v2RequestPersonalizationFeatures);
+    }
+
+    /**
+     * Add reboot and standby buttons for the operations the device supports (API V2)
+     * @param statistics map to store statistics data to
+     * @param controls list to add controllable properties to
+     * @throws Exception during http communication
+     */
+    private void v2RequestSupportedOperations(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
         List<String> supportedOperations = getSupportedOperations();
 
         if(supportedOperations.contains("reboot")){
-            statistics.put(REBOOT_NAME, "");
+            statistics.put(REBOOT_NAME, "N/A");
             controls.add(createButton(REBOOT_NAME, REBOOT_NAME, "Rebooting...", V2_REBOOT_GRACE_PERIOD));
         }
         if(supportedOperations.contains("standby")){
-            statistics.put(STANDBY_NAME, "");
+            statistics.put(STANDBY_NAME, "N/A");
             controls.add(createButton(STANDBY_NAME, STANDBY_NAME, "Processing...", 0));
         }
+    }
 
-        v2RequestPowerStatus(statistics, controls);
-        v2RequestVideoMode(statistics, controls);
-        v2RequestAudioMode(statistics, controls);
-        v2RequestNetworkConfiguration(statistics);
-        v2RequestDeviceIdentity(statistics);
-        v2RequestFeatures(statistics, controls);
-        v2RequestPersonalizationFeatures(statistics, controls);
+    /**
+     * Collect one property group into its own map and list. On success the result is added to the cycle and kept
+     * as the group's last good values; on failure the group's last good values are reported instead, so one failing
+     * group doesn't wipe the others.
+     * @param group group name, used for logging and for the last good values
+     * @param statistics map of the current cycle
+     * @param controls controls of the current cycle
+     * @param results cycle results, to report the device unreachable when every group fails
+     * @param fetcher the group's collection method
+     */
+    private void collectGroup(String group, Map<String, String> statistics, List<AdvancedControllableProperty> controls,
+                              GroupResults results, GroupFetcher fetcher) {
+        results.attempted++;
+        Map<String, String> groupStatistics = new HashMap<>();
+        List<AdvancedControllableProperty> groupControls = new ArrayList<>();
+        try {
+            fetcher.fetch(groupStatistics, groupControls);
+            lastGoodGroupStatistics.put(group, groupStatistics);
+            lastGoodGroupControls.put(group, groupControls);
+        } catch (Exception e) {
+            results.failed++;
+            results.lastError = e;
+            logger.error(String.format("Unable to collect ClickShare property group %s", group), e);
+            groupStatistics = lastGoodGroupStatistics.getOrDefault(group, Collections.emptyMap());
+            groupControls = lastGoodGroupControls.getOrDefault(group, Collections.emptyList());
+        }
+        statistics.putAll(groupStatistics);
+        controls.addAll(groupControls);
     }
 
     @Override
@@ -410,12 +503,13 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
         setDeviceProperties(statistics, deviceInfo);
         for(int i = 1; i < deviceInfo.get("Processes").get("ProcessCount").asInt() + 1; i++){
             JsonNode process = deviceInfo.get("Processes").get("ProcessTable").get(String.valueOf(i));
-            statistics.put(String.format("Processes#%s. %s", i, process.get("Name").asText()), process.get("Status").asText());
+            statistics.put(String.format("Processes#%s.%s", i, process.get("Name").asText()), process.get("Status").asText());
         }
 
-        statistics.put(AUDIO_NAME, "");
-        controls.add(createSwitch(AUDIO_NAME, "enabled", "disabled", audioEnabled.asBoolean()));
-        statistics.put(REBOOT_NAME, "");
+        boolean audioEnabledValue = audioEnabled.asBoolean();
+        statistics.put(AUDIO_NAME, String.valueOf(audioEnabledValue));
+        controls.add(createSwitch(AUDIO_NAME, "Enabled", "Disabled", audioEnabledValue));
+        statistics.put(REBOOT_NAME, "N/A");
         controls.add(createButton(REBOOT_NAME, REBOOT_NAME, "Rebooting...", V1_REBOOT_GRACE_PERIOD));
 
         setDisplayStatistics(statistics, controls);
@@ -429,22 +523,23 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void setDeviceProperties(Map<String, String> statistics, JsonNode deviceInfo){
         deviceModel = deviceInfo.get("ModelName").asText();
-        statistics.put("Device Information#Article Number", deviceInfo.get("ArticleNumber").asText());
-        statistics.put("Device Information#Model Name", deviceModel);
-        statistics.put("Device Information#Serial Number", deviceInfo.get("SerialNumber").asText());
+        statistics.put("DeviceInformation#ArticleNumber", deviceInfo.get("ArticleNumber").asText());
+        statistics.put("DeviceInformation#ModelName", deviceModel);
+        statistics.put("DeviceInformation#SerialNumber", deviceInfo.get("SerialNumber").asText());
 
-        statistics.put("Device Status#Uptime (sec)", deviceInfo.get("CurrentUptime").asText());
-        statistics.put("Device Status#Uptime Total (sec)", deviceInfo.get("TotalUptime").asText());
-        statistics.put("Device Status#First Used", deviceInfo.get("FirstUsed").asText());
-        statistics.put("Device Status#In Use", deviceInfo.get("InUse").asText());
-        statistics.put("Device Status#Status", DEVICE_STATUSES.get(deviceInfo.get("Status").asInt()));
-        statistics.put("Device Status#Sharing", deviceInfo.get("Sharing").asText());
+        statistics.put("DeviceStatus#Uptime(sec)", deviceInfo.get("CurrentUptime").asText());
+        statistics.put("DeviceStatus#UptimeTotal(sec)", deviceInfo.get("TotalUptime").asText());
+        statistics.put("DeviceStatus#FirstUsed", deviceInfo.get("FirstUsed").asText());
+        statistics.put("DeviceStatus#InUse", deviceInfo.get("InUse").asText());
+        statistics.put("DeviceStatus#Status", DEVICE_STATUSES.get(deviceInfo.get("Status").asInt()));
+        statistics.put("DeviceStatus#Sharing", deviceInfo.get("Sharing").asText());
 
-        addStatisticsProperty(statistics, "Device Status#Status Message", deviceInfo.get("StatusMessage"));
-        addStatisticsProperty(statistics, "Device Sensors#Cpu Temperature (C)", deviceInfo.get("Sensors").get("CpuTemperature"));
-        addStatisticsProperty(statistics, "Device Sensors#Pcie Temperature (C)", deviceInfo.get("Sensors").get("PcieTemperature"));
-        addStatisticsProperty(statistics, "Device Sensors#Sio Temperature (C)", deviceInfo.get("Sensors").get("SioTemperature"));
-        addStatisticsProperty(statistics, "Last used", deviceInfo.get("LastUsed"));
+        addStatisticsProperty(statistics, "DeviceStatus#StatusMessage", deviceInfo.get("StatusMessage"));
+        addStatisticsProperty(statistics, "DeviceSensors#CPUTemperature(C)", deviceInfo.get("Sensors").get("CpuTemperature"));
+        addStatisticsProperty(statistics, "DeviceSensors#PCIETemperature(C)", deviceInfo.get("Sensors").get("PcieTemperature"));
+        addStatisticsProperty(statistics, "DeviceSensors#SIOTemperature(C)", deviceInfo.get("Sensors").get("SioTemperature"));
+        addStatisticsProperty(statistics, "DeviceSensors#CaseFanSpeed(rpm)", deviceInfo.get("Sensors").get("CaseFanSpeed"));
+        addStatisticsProperty(statistics, "LastUsed", deviceInfo.get("LastUsed"));
     }
 
     /**
@@ -455,7 +550,7 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void setOnScreenTextStatistics(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception{
         JsonNode display = getApiV1JsonNode(supportedApiVersion + V1_ON_SCREEN_TEXT);
-        addStatisticsProperty(statistics, "On Screen Text#Location", display.get("Location"));
+        addStatisticsProperty(statistics, "OnScreenText#Location", display.get("Location"));
 
         addStatisticsProperty(statistics, ONSCREEN_LANGUAGE_NAME, display.get("Language"));
         controls.add(createDropdown(ONSCREEN_LANGUAGE_NAME, display.get("Language").asText(), Arrays.asList(display.get("SupportedLanguages").asText().split(","))));
@@ -481,10 +576,11 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void setDisplayStatistics(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
         JsonNode display = getApiV1JsonNode(supportedApiVersion + V1_DISPLAY);
-        statistics.put(DISPLAY_STANDBY_NAME, "");
-        controls.add(createSwitch(DISPLAY_STANDBY_NAME, "On", "Off", display.get("StandbyState").asBoolean()));
+        boolean displayStandby = display.get("StandbyState").asBoolean();
+        statistics.put(DISPLAY_STANDBY_NAME, String.valueOf(displayStandby));
+        controls.add(createSwitch(DISPLAY_STANDBY_NAME, "On", "Off", displayStandby));
 
-        statistics.put("Display#Display Count", display.get("DisplayCount").asText());
+        statistics.put("Display#DisplayCount", display.get("DisplayCount").asText());
 
         addStatisticsProperty(statistics, DISPLAY_TIMEOUT_NAME, display.get("DisplayTimeout"));
         controls.add(createDropdown(DISPLAY_TIMEOUT_NAME, display.get("DisplayTimeout").asText(), deviceModel.equals(CSE800) ? CSE800_DISPLAY_TIMEOUTS : TIMEOUTS));
@@ -506,15 +602,15 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
 
         for(int i = 1; i < display.get("OutputCount").asInt() + 1; i++){
             JsonNode currentNode = display.get("OutputTable").get(String.valueOf(i));
-            statistics.put(String.format("Display#Output %s Connected", i), currentNode.get("Connected").asText());
-            statistics.put(String.format("Display#Output %s Enabled", i), currentNode.get("Enabled").asText());
-            statistics.put(String.format("Display#Output %s Native Resolution", i), currentNode.get("NativeResolution").asText());
-            statistics.put(String.format("Display#Output %s Port", i), currentNode.get("Port").asText());
-            statistics.put(String.format("Display#Output %s Position", i), currentNode.get("Position").asText());
-            statistics.put(String.format("Display#Output %s Resolution", i), currentNode.get("Resolution").asText());
+            statistics.put(String.format("Display#Output%sConnected", i), currentNode.get("Connected").asText());
+            statistics.put(String.format("Display#Output%sEnabled", i), currentNode.get("Enabled").asText());
+            statistics.put(String.format("Display#Output%sNativeResolution", i), currentNode.get("NativeResolution").asText());
+            statistics.put(String.format("Display#Output%sPort", i), currentNode.get("Port").asText());
+            statistics.put(String.format("Display#Output%sPosition", i), currentNode.get("Position").asText());
+            statistics.put(String.format("Display#Output%sResolution", i), currentNode.get("Resolution").asText());
 
-            controls.add(createDropdown(String.format("Display#Output %s Resolution", i), currentNode.get("Resolution").asText(),
-                    Arrays.asList(currentNode.get("SupportedResolutions").asText().split(","))));
+            controls.add(createDropdown(String.format("Display#Output%sResolution", i), currentNode.get("Resolution").asText(),
+                    resolutionOptions(currentNode.get("SupportedResolutions").asText())));
         }
     }
 
@@ -559,13 +655,17 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
         JsonNode powerStatusName = getApiV1JsonNode(supportedApiVersion + V1_6_SYSTEM_STATE);
         JsonNode standbyStatus = getApiV1JsonNode(supportedApiVersion + V1_6_REQUEST_STANDBY);
 
-        statistics.put(STANDBY_NAME, "");
-
+        Boolean inStandby = null;
         if(!powerStatusName.asText().isEmpty()){
             addStatisticsProperty(statistics, POWER_STATUS_NAME, powerStatusName);
-            controls.add(createSwitch(STANDBY_NAME, "On", "Off", powerStatusName.asText().equals("Standby")));
+            inStandby = powerStatusName.asText().equals("Standby");
         } else if (!standbyStatus.asText().isEmpty()){
-            controls.add(createSwitch(STANDBY_NAME, "On", "Off", standbyStatus.asBoolean()));
+            inStandby = standbyStatus.asBoolean();
+        }
+        // a switch: the statistic carries its state, in the same form the control cache update writes
+        if(inStandby != null){
+            statistics.put(STANDBY_NAME, String.valueOf(inStandby));
+            controls.add(createSwitch(STANDBY_NAME, "On", "Off", inStandby));
         }
     }
 
@@ -579,11 +679,13 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
         JsonNode blackboardSaving = getApiV1JsonNode(supportedApiVersion + V1_7_BLACKBOARD_SAVING);
         JsonNode softwareUpdateName = getApiV1JsonNode(supportedApiVersion + V1_7_UPDATE_TYPE);
 
-        addStatisticsProperty(statistics, BLACKBOARD_SAVING_NAME, blackboardSaving);
         addStatisticsProperty(statistics, SOFTWARE_UPDATE_NAME, softwareUpdateName);
-
-        controls.add(createSwitch(BLACKBOARD_SAVING_NAME, "On", "Off", blackboardSaving.asBoolean()));
         controls.add(createDropdown(SOFTWARE_UPDATE_NAME, softwareUpdateName.asText(), SOFTWARE_UPDATE_TYPES));
+
+        // not on CS-100 / CSE-200 (R5900056/11 p.66): no statistic, no control
+        if(addStatisticsProperty(statistics, BLACKBOARD_SAVING_NAME, blackboardSaving)){
+            controls.add(createSwitch(BLACKBOARD_SAVING_NAME, "On", "Off", blackboardSaving.asBoolean()));
+        }
     }
 
     /**
@@ -612,9 +714,9 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * @throws Exception during http communication
      */
     private void v1_11_RequestDeviceInfo(Map<String, String> statistics) throws Exception {
-        addStatisticsProperty(statistics, "Network#Wlan IP Address", getApiV1JsonNode(supportedApiVersion + V1_11_WLAN_IP_ADDRESS));
-        addStatisticsProperty(statistics, "Network#Wlan Subnet Mask", getApiV1JsonNode(supportedApiVersion + V1_11_WLAN_SUBNET_MASK));
-        addStatisticsProperty(statistics, "Device Sensors#Cpu Fan Speed", getApiV1JsonNode(supportedApiVersion + V1_11_CPU_FAN_SPEED));
+        addStatisticsProperty(statistics, "Network#WLANIPAddress", getApiV1JsonNode(supportedApiVersion + V1_11_WLAN_IP_ADDRESS));
+        addStatisticsProperty(statistics, "Network#WLANSubnetMask", getApiV1JsonNode(supportedApiVersion + V1_11_WLAN_SUBNET_MASK));
+        addStatisticsProperty(statistics, "DeviceSensors#CPUFanSpeed", getApiV1JsonNode(supportedApiVersion + V1_11_CPU_FAN_SPEED));
         addStatisticsProperty(statistics, "Display#CEC", getApiV1JsonNode(supportedApiVersion + V1_11_DISPLAY_CEC));
     }
 
@@ -626,8 +728,10 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void v1_13_RequestDeviceInfo(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
         JsonNode enableMiracast = getApiV1JsonNode(supportedApiVersion + V1_13_ENABLE_MIRACAST);
-        addStatisticsProperty(statistics, MIRACAST_NAME, enableMiracast);
-        controls.add(createSwitch(MIRACAST_NAME, "enabled", "disabled", enableMiracast.asBoolean()));
+        // CSE-200+ only (R5900056/11 p.82): no statistic, no control
+        if(addStatisticsProperty(statistics, MIRACAST_NAME, enableMiracast)){
+            controls.add(createSwitch(MIRACAST_NAME, "Enabled", "Disabled", enableMiracast.asBoolean()));
+        }
     }
 
     /**
@@ -638,8 +742,10 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void v1_14_RequestDeviceInfo(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
         JsonNode screensaverMode = getApiV1JsonNode(supportedApiVersion + V1_14_SCREEN_SAVER_MODE);
-        addStatisticsProperty(statistics, SCREENSAVER_MODE_NAME, screensaverMode);
-        controls.add(createDropdown(SCREENSAVER_MODE_NAME, screensaverMode.asText(), SCREENSAVER_MODE_NAMES));
+        // not on CS-100 / CSE-200 (R5900056/11 p.84): no statistic, no control
+        if(addStatisticsProperty(statistics, SCREENSAVER_MODE_NAME, screensaverMode)){
+            controls.add(createDropdown(SCREENSAVER_MODE_NAME, screensaverMode.asText(), SCREENSAVER_MODE_NAMES));
+        }
     }
 
     /**
@@ -664,7 +770,8 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
                 return response.get("data").get("value");
             }
         } catch (CommandFailureException cfe) {
-            if(cfe.getResponse().contains("Resource does not exist")){
+            String errorResponse = cfe.getResponse();
+            if(errorResponse != null && errorResponse.contains("Resource does not exist")){
                 logger.debug(String.format("Unable to fetch data from %s. Resource is not available or deprecated.", url));
             } else {
                 throw cfe;
@@ -704,7 +811,7 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
                 false).map(JsonNode::asText).collect(Collectors.toList())));
 
         statistics.put(AUDIO_NAME, response.get("enabled").asText());
-        controls.add(createSwitch(AUDIO_NAME, "enabled", "disabled", response.get("enabled").asBoolean()));
+        controls.add(createSwitch(AUDIO_NAME, "Enabled", "Disabled", response.get("enabled").asBoolean()));
     }
 
     /**
@@ -775,22 +882,22 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * */
     private void v2RequestNetworkConfiguration(Map<String, String> statistics) throws Exception {
         JsonNode response = doGet(supportedApiVersion + CONFIGURATION_NETWORK, JsonNode.class);
-        addStatisticsProperty(statistics, "Network configuration#Hostname", response.get("hostname"));
+        addStatisticsProperty(statistics, "NetworkConfiguration#Hostname", response.get("hostname"));
 
         JsonNode proxy = response.get("services").get("proxy");
         JsonNode dhcpServer = response.get("services").get("dhcpServer");
 
         boolean proxyEnabled = proxy.get("enabled").asBoolean();
-        statistics.put("Network configuration#Proxy", proxyEnabled ? "enabled" : "disabled");
+        statistics.put("NetworkConfiguration#Proxy", proxyEnabled ? "Enabled" : "Disabled");
         if(proxyEnabled){
-            addStatisticsProperty(statistics, "Network configuration#Proxy server address", proxy.get("serverAddress"));
-            addStatisticsProperty(statistics, "Network configuration#Proxy username", proxy.get("username"));
+            addStatisticsProperty(statistics, "NetworkConfiguration#ProxyServerAddress", proxy.get("serverAddress"));
+            addStatisticsProperty(statistics, "NetworkConfiguration#ProxyUsername", proxy.get("username"));
         }
 
-        addStatisticsProperty(statistics, "Network configuration#DHCP Domain name", dhcpServer.get("domainName"));
-        addStatisticsProperty(statistics, "Network configuration#DHCP MAX address", dhcpServer.get("maxAddress"));
-        addStatisticsProperty(statistics, "Network configuration#DHCP MIN address", dhcpServer.get("minAddress"));
-        addStatisticsProperty(statistics, "Network configuration#DHCP Subnet mask", dhcpServer.get("subnetMask"));
+        addStatisticsProperty(statistics, "NetworkConfiguration#DHCPDomainName", dhcpServer.get("domainName"));
+        addStatisticsProperty(statistics, "NetworkConfiguration#DHCPMaximumAddress", dhcpServer.get("maxAddress"));
+        addStatisticsProperty(statistics, "NetworkConfiguration#DHCPMinimumAddress", dhcpServer.get("minAddress"));
+        addStatisticsProperty(statistics, "NetworkConfiguration#DHCPSubnetMask", dhcpServer.get("subnetMask"));
 
         populateNetworkConfigurationData(response, "wired", statistics);
         populateNetworkConfigurationData(response, "wireless", statistics);
@@ -804,10 +911,10 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * */
     private void v2RequestDeviceIdentity(Map<String, String> statistics) throws Exception {
         JsonNode response = doGet(supportedApiVersion + DEVICE_IDENTITY, JsonNode.class);
-        addStatisticsProperty(statistics, "Device information#Serial number", response.get("serialNumber"));
-        addStatisticsProperty(statistics, "Device information#Article number", response.get("articleNumber"));
-        addStatisticsProperty(statistics, "Device information#Model name", response.get("modelName"));
-        addStatisticsProperty(statistics, "Device information#Product name", response.get("productName"));
+        addStatisticsProperty(statistics, "DeviceInformation#SerialNumber", response.get("serialNumber"));
+        addStatisticsProperty(statistics, "DeviceInformation#ArticleNumber", response.get("articleNumber"));
+        addStatisticsProperty(statistics, "DeviceInformation#ModelName", response.get("modelName"));
+        addStatisticsProperty(statistics, "DeviceInformation#ProductName", response.get("productName"));
     }
 
     /**
@@ -845,7 +952,7 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
                                       Map<String, String> statistics, List<AdvancedControllableProperty> controls){
         boolean featureEnabled = response.get(triggerKey).asBoolean();
         statistics.put(name, String.valueOf(featureEnabled));
-        controls.add(createSwitch(name, "enabled", "disabled", featureEnabled));
+        controls.add(createSwitch(name, "Enabled", "Disabled", featureEnabled));
     }
 
     /**
@@ -855,7 +962,8 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * @throws UnsupportedOperationException when no available api version is retrieved
      */
     private String getSupportedVersion() throws Exception {
-        JsonNode response = doGet(supportedApiVersion + API_SUPPORTED_VERSIONS, JsonNode.class);
+        // version discovery lives at the root, not under the current version's prefix
+        JsonNode response = doGet(API_SUPPORTED_VERSIONS, JsonNode.class);
         String version = "";
         if(response.get("status").asInt() == 200){
             ArrayNode versions = (ArrayNode) response.get("data").get("value");
@@ -892,13 +1000,13 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void setNetworkData(JsonNode jsonNode, String key, Map<String, String> statistics) {
             int id = jsonNode.get("id").asInt();
-            addStatisticsProperty(statistics, String.format("Network configuration: %s#Configuration %s Operation Mode", key, id), jsonNode.get("operationMode"));
-            addStatisticsProperty(statistics, String.format("Network configuration: %s#Configuration %s Addressing", key, id), jsonNode.get("addressing"));
-            addStatisticsProperty(statistics, String.format("Network configuration: %s#Configuration %s Status", key, id), jsonNode.get("status"));
-            addStatisticsProperty(statistics, String.format("Network configuration: %s#Configuration %s Ip Address", key, id), jsonNode.get("ipAddress"));
-            addStatisticsProperty(statistics, String.format("Network configuration: %s#Configuration %s Subnet Mask", key, id), jsonNode.get("subnetMask"));
-            addStatisticsProperty(statistics, String.format("Network configuration: %s#Configuration %s Default Gateway", key, id), jsonNode.get("defaultGateway"));
-            addStatisticsProperty(statistics, String.format("Network configuration: %s#Configuration %s MAC Address", key, id), jsonNode.get("macAddress"));
+            addStatisticsProperty(statistics, String.format("NetworkConfiguration:%s#Configuration%sOperationMode", key, id), jsonNode.get("operationMode"));
+            addStatisticsProperty(statistics, String.format("NetworkConfiguration:%s#Configuration%sAddressing", key, id), jsonNode.get("addressing"));
+            addStatisticsProperty(statistics, String.format("NetworkConfiguration:%s#Configuration%sStatus", key, id), jsonNode.get("status"));
+            addStatisticsProperty(statistics, String.format("NetworkConfiguration:%s#Configuration%sIPAddress", key, id), jsonNode.get("ipAddress"));
+            addStatisticsProperty(statistics, String.format("NetworkConfiguration:%s#Configuration%sSubnetMask", key, id), jsonNode.get("subnetMask"));
+            addStatisticsProperty(statistics, String.format("NetworkConfiguration:%s#Configuration%sDefaultGateway", key, id), jsonNode.get("defaultGateway"));
+            addStatisticsProperty(statistics, String.format("NetworkConfiguration:%s#Configuration%sMACAddress", key, id), jsonNode.get("macAddress"));
     }
 
     /**
@@ -908,13 +1016,15 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * @param name name of the property
      * @param node to extract textual data from
      * */
-    private void addStatisticsProperty(Map<String, String> statistics, String name, JsonNode node){
+    private boolean addStatisticsProperty(Map<String, String> statistics, String name, JsonNode node){
         if(node != null && !node.isNull()){
             String value = node.asText();
             if(!StringUtils.isNullOrEmpty(value.trim())) {
                 statistics.put(name, value);
+                return true;
             }
         }
+        return false;
     }
 
     /**
@@ -1023,7 +1133,7 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
             updateLocalControllablePropertyState(property, value);
         }
         updateLatestControlTimestamp();
-        return false;
+        return success;
     }
 
     /**
@@ -1056,7 +1166,12 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * @param value new property value
      */
     private void updateLocalControllablePropertyState(String property, String value){
+        if(localStatistics == null){
+            // a control sent before the first poll: nothing cached yet, the next poll reads the new value
+            return;
+        }
         localStatistics.getStatistics().put(property, value);
+        lastGoodGroupStatistics.values().stream().filter(group -> group.containsKey(property)).forEach(group -> group.put(property, value));
         localStatistics.getControllableProperties().stream().filter(cp -> cp.getName().equals(property)).findFirst().ifPresent(cp -> {
             cp.setValue(value);
             cp.setTimestamp(new Date());
