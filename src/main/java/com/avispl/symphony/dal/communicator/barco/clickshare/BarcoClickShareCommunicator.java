@@ -576,8 +576,9 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void setDisplayStatistics(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
         JsonNode display = getApiV1JsonNode(supportedApiVersion + V1_DISPLAY);
-        statistics.put(DISPLAY_STANDBY_NAME, "N/A");
-        controls.add(createSwitch(DISPLAY_STANDBY_NAME, "On", "Off", display.get("StandbyState").asBoolean()));
+        boolean displayStandby = display.get("StandbyState").asBoolean();
+        statistics.put(DISPLAY_STANDBY_NAME, String.valueOf(displayStandby));
+        controls.add(createSwitch(DISPLAY_STANDBY_NAME, "On", "Off", displayStandby));
 
         statistics.put("Display#DisplayCount", display.get("DisplayCount").asText());
 
@@ -654,13 +655,17 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
         JsonNode powerStatusName = getApiV1JsonNode(supportedApiVersion + V1_6_SYSTEM_STATE);
         JsonNode standbyStatus = getApiV1JsonNode(supportedApiVersion + V1_6_REQUEST_STANDBY);
 
-        statistics.put(STANDBY_NAME, "N/A");
-
+        Boolean inStandby = null;
         if(!powerStatusName.asText().isEmpty()){
             addStatisticsProperty(statistics, POWER_STATUS_NAME, powerStatusName);
-            controls.add(createSwitch(STANDBY_NAME, "On", "Off", powerStatusName.asText().equals("Standby")));
+            inStandby = powerStatusName.asText().equals("Standby");
         } else if (!standbyStatus.asText().isEmpty()){
-            controls.add(createSwitch(STANDBY_NAME, "On", "Off", standbyStatus.asBoolean()));
+            inStandby = standbyStatus.asBoolean();
+        }
+        // a switch: the statistic carries its state, in the same form the control cache update writes
+        if(inStandby != null){
+            statistics.put(STANDBY_NAME, String.valueOf(inStandby));
+            controls.add(createSwitch(STANDBY_NAME, "On", "Off", inStandby));
         }
     }
 
