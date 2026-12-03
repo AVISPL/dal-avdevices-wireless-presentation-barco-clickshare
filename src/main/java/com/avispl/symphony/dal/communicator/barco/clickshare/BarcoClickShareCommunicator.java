@@ -674,11 +674,13 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
         JsonNode blackboardSaving = getApiV1JsonNode(supportedApiVersion + V1_7_BLACKBOARD_SAVING);
         JsonNode softwareUpdateName = getApiV1JsonNode(supportedApiVersion + V1_7_UPDATE_TYPE);
 
-        addStatisticsProperty(statistics, BLACKBOARD_SAVING_NAME, blackboardSaving);
         addStatisticsProperty(statistics, SOFTWARE_UPDATE_NAME, softwareUpdateName);
-
-        controls.add(createSwitch(BLACKBOARD_SAVING_NAME, "On", "Off", blackboardSaving.asBoolean()));
         controls.add(createDropdown(SOFTWARE_UPDATE_NAME, softwareUpdateName.asText(), SOFTWARE_UPDATE_TYPES));
+
+        // not on CS-100 / CSE-200 (R5900056/11 p.66): no statistic, no control
+        if(addStatisticsProperty(statistics, BLACKBOARD_SAVING_NAME, blackboardSaving)){
+            controls.add(createSwitch(BLACKBOARD_SAVING_NAME, "On", "Off", blackboardSaving.asBoolean()));
+        }
     }
 
     /**
@@ -721,8 +723,10 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void v1_13_RequestDeviceInfo(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
         JsonNode enableMiracast = getApiV1JsonNode(supportedApiVersion + V1_13_ENABLE_MIRACAST);
-        addStatisticsProperty(statistics, MIRACAST_NAME, enableMiracast);
-        controls.add(createSwitch(MIRACAST_NAME, "Enabled", "Disabled", enableMiracast.asBoolean()));
+        // CSE-200+ only (R5900056/11 p.82): no statistic, no control
+        if(addStatisticsProperty(statistics, MIRACAST_NAME, enableMiracast)){
+            controls.add(createSwitch(MIRACAST_NAME, "Enabled", "Disabled", enableMiracast.asBoolean()));
+        }
     }
 
     /**
@@ -733,8 +737,10 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      */
     private void v1_14_RequestDeviceInfo(Map<String, String> statistics, List<AdvancedControllableProperty> controls) throws Exception {
         JsonNode screensaverMode = getApiV1JsonNode(supportedApiVersion + V1_14_SCREEN_SAVER_MODE);
-        addStatisticsProperty(statistics, SCREENSAVER_MODE_NAME, screensaverMode);
-        controls.add(createDropdown(SCREENSAVER_MODE_NAME, screensaverMode.asText(), SCREENSAVER_MODE_NAMES));
+        // not on CS-100 / CSE-200 (R5900056/11 p.84): no statistic, no control
+        if(addStatisticsProperty(statistics, SCREENSAVER_MODE_NAME, screensaverMode)){
+            controls.add(createDropdown(SCREENSAVER_MODE_NAME, screensaverMode.asText(), SCREENSAVER_MODE_NAMES));
+        }
     }
 
     /**
@@ -1005,13 +1011,15 @@ public class BarcoClickShareCommunicator extends RestCommunicator implements Mon
      * @param name name of the property
      * @param node to extract textual data from
      * */
-    private void addStatisticsProperty(Map<String, String> statistics, String name, JsonNode node){
+    private boolean addStatisticsProperty(Map<String, String> statistics, String name, JsonNode node){
         if(node != null && !node.isNull()){
             String value = node.asText();
             if(!StringUtils.isNullOrEmpty(value.trim())) {
                 statistics.put(name, value);
+                return true;
             }
         }
+        return false;
     }
 
     /**
